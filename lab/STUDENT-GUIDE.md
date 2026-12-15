@@ -26,7 +26,7 @@ The answer shows up in your pull request.
  |  Your repo: dags/, data/, .github/         |                    |
  |  Pull request  --->  GitHub Action  -----------------------------+
  |        ^                   |           |
- |        +---- comment ------+           |
+ |        +---- report  ------+           |
  +--------------------------------------------+
 ```
 
@@ -44,12 +44,8 @@ The answer shows up in your pull request.
 | Remote Executor | A small Docker stack on your laptop. It is the only door between your laptop and Beacon. |
 | Owner | The person in Beacon who is responsible for an asset |
 
-Two roads lead into Beacon.
-
-| Road | What sends it | What it carries |
-|---|---|---|
-| Push | Airflow plugin, through the Remote Executor | DAG, task, input and output files |
-| Pull | Git discovery, through the Remote Executor | The files in your repo (`git:` datasets) |
+One road leads into Beacon: the Airflow plugin, through the Remote Executor.
+It carries the DAG, the tasks, and the input and output files.
 
 The Action only **reads** from Beacon.
 
@@ -166,8 +162,8 @@ outlets=[Dataset("airflow", "data/output/orders_clean.csv")],
 ```
 
 - The plugin reads `inlets` and `outlets` to draw the lineage.
-- The platform names (`git`, `airflow`) must match what Beacon discovery calls the same files.
-- If they do not match, Beacon shows two copies of each file.
+- The plugin also creates each file as a dataset in Beacon. Nothing else has to create them first.
+- The platform name is a label you choose. Use the same one every time for the same file.
 - The Action looks files up by their path in these lines.
 
 `csv_copy` also runs a SQL step (`CREATE TABLE ... AS SELECT order_id, customer, amount, status ...`).
@@ -230,42 +226,11 @@ You want:
 In Beacon, open **Remote Executors**. Your agent shows as a card.
 The card should say **Healthy**, and the top boxes should show 1 registered and 1 healthy.
 "No connectors" on the card is normal for this lab.
-Open the agent card for **Agent Detail** (you need it in Part 4).
+Open the agent card for **Agent Detail** (you need it in Part 3).
 
 ---
 
-## Part 3. Find your repo from Beacon (Git discovery)
-
-**Goal:** Beacon learns the files in your repo, so `git:data/input/orders.csv` exists.
-
-1. In Beacon, open **Remote Executors**, then the **Discovery Source** tab, then add a new source.
-2. Pick your agent.
-3. Choose the **Git** source type.
-4. Fill in:
-
-   | Field | Value |
-   |---|---|
-   | Repo URL | `https://github.com/<you>/change-management.git` |
-   | Branch | `main` |
-   | Include paths | `dags/**` and `data/**` |
-   | Credential | a read-only GitHub token for the repo (type it in Beacon, never in git) |
-
-5. Save, then click **Sync**.
-6. Wait for status **COMPLETE**.
-
-(The exact field names can differ a little in your tenant. Ask your instructor if one is missing.)
-
-A later sync only reads **new commits**.
-If you change the include paths, push a new commit before you sync again.
-
-### Check it
-
-Open **Assets** and search `orders.csv`.
-You should see a `git` dataset with the path `data/input/orders.csv`.
-
----
-
-## Part 4. Create the data ingestion token
+## Part 3. Create the data ingestion token
 
 **Goal:** a `bdi_...` token that lets Airflow send lineage to your executor.
 
@@ -299,7 +264,7 @@ To revoke: call `DELETE` on the same URL. It stops in about 30 seconds.
 
 ---
 
-## Part 5. Install Airflow with the Beacon plugin
+## Part 4. Install Airflow with the Beacon plugin
 
 **Goal:** Airflow 3.0.6 in Docker, with the plugin, sending lineage to your executor.
 
@@ -389,7 +354,7 @@ curl -sk https://localhost:9001/health
 
 ---
 
-## Part 6. See the lineage in Beacon
+## Part 5. See the lineage in Beacon
 
 In Beacon, search for `csv_copy` and `orders_clean.csv`.
 
@@ -400,7 +365,7 @@ You should find:
 | `csv_copy` | DAG (data flow) |
 | `copy_orders` | Task (data job) |
 | `orders_report`, `build_report` | The second DAG and task |
-| `orders` and `orders_clean` | Two SQLite tables made by the SQL step, platform `sqlite` |
+| `orders.public.orders` and `orders.public.orders_clean` | Two SQLite tables made by the SQL step, platform `sqlite` |
 | `data/input/orders.csv` | Dataset, platform `git` |
 | `data/output/orders_clean.csv` | Dataset, platform `airflow` |
 | `data/output/orders_report.csv` | Dataset, platform `airflow` |
@@ -413,30 +378,16 @@ orders.csv  ->  copy_orders  ->  orders_clean.csv  ->  build_report  ->  orders_
 
 The tasks show the owner `airflow`. The plugin sets that by default. It matches no GitHub user, and that is fine.
 
-### About dataset names
-
-Beacon joins two sources of the same dataset only when both give the **same name** (platform + path).
-
-| Asset | Joins? |
-|---|---|
-| DAG and task | Yes. Discovery and the plugin use the same naming rule. |
-| CSV files | Maybe. The name must match in both places. |
-| SQLite tables | No. The plugin names them `orders.public.orders`. Discovery names them `sqlite_default.main.orders`. |
-
-- You may see two entries for one table. That is a known limit of local files and SQLite.
-- A real database (Postgres, Snowflake) gives the same name on both sides. Then they join.
-- No setting fixes this. Do not rename things to force a match.
-
 ### About columns
 
 - The plugin finds column edges from the SQL in `csv_copy`.
 - Beacon only draws column lineage when both datasets have a full column list.
-- Discovery may give only some columns of the CSV, and nothing sends columns for the output.
+- Nothing reads the column names of the CSV files, so Beacon has no column list for them.
 - So **you may not see column lineage in this lab**. That is a known limit, not a mistake of yours.
 
 ---
 
-## Part 7. Create the Beacon API token
+## Part 6. Create the Beacon API token
 
 **Goal:** a token the GitHub Action uses to read lineage.
 
@@ -462,12 +413,12 @@ This is **not** the bootstrap token and **not** the `bdi_` token.
 
 ---
 
-## Part 8. Connect GitHub to Beacon
+## Part 7. Connect GitHub to Beacon
 
 **Goal:** the Action can read from Beacon.
 
 1. In your repo: **Settings, Secrets and variables, Actions, New repository secret**.
-2. Name: `BEACON_API_TOKEN`. Value: the token from Part 7.
+2. Name: `BEACON_API_TOKEN`. Value: the token from Part 6.
 3. Or from your terminal:
    ```bash
    gh secret set BEACON_API_TOKEN -R <you>/change-management
@@ -484,16 +435,16 @@ What the Action does on each pull request:
 | 3 | Looks each dataset up in Beacon: `GET /assets?q=...` |
 | 4 | Reads the lineage: `GET /lineage/{urn}?direction=both&depth=2` |
 | 5 | Reads the owners: `GET /assets/{urn}` |
-| 6 | Writes one comment on the PR, and asks the owners to review |
+| 6 | Writes the report into the PR description, and asks the owners to review |
 
-The comment lists every API call it made.
+The report lists every API call it made.
 The token shows as `****` plus its last 4 characters, never in full.
 
 Pull requests from **forks** do not get secrets. Use a branch in the same repo.
 
 ---
 
-## Part 9. Run the pull request test
+## Part 8. Run the pull request test
 
 ### Test A. A new input file
 
@@ -509,11 +460,11 @@ Pull requests from **forks** do not get secrets. Use a branch in the same repo.
    ```
 3. **Do not run this DAG in Airflow.** The test only works while Beacon has never seen `returns.csv`.
 4. Commit, push, and open a pull request into `main`.
-5. Wait about a minute. Open the PR and read the bot comment.
+5. Wait about a minute. Open the PR and read the description. The report is at the bottom.
 
 You should see:
 
-| Part of the comment | What it means |
+| Part of the report | What it means |
 |---|---|
 | **Reads** `returns.csv` (new, not in Beacon) | The API search returned 0 items |
 | Warning: Beacon has no lineage for `returns.csv` | What it feeds is unknown |
@@ -530,11 +481,11 @@ Close this PR when you are done reading it.
 The workflow also starts when a file under `data/` changes.
 Edit `data/input/orders.csv`, push, and open a PR.
 The Action finds the DAG that declares that file, then runs the same lookup.
-Both files are known to Beacon here, so this PR can turn green once the owners are set (Part 10).
+Both files are known to Beacon here, so this PR can turn green once the owners are set (Part 9).
 
 ---
 
-## Part 10. Add owners
+## Part 9. Add owners
 
 **Goal:** turn the check on the Test B pull request green.
 
@@ -552,7 +503,7 @@ Both files are known to Beacon here, so this PR can turn green once the owners a
    ```
    (Beacon owner on the left, GitHub login on the right.)
 4. The GitHub user must be a collaborator on the repo to be a reviewer.
-5. GitHub does not let the PR author review their own PR. If the owner opened the PR, the comment says so.
+5. GitHub does not let the PR author review their own PR. If the owner opened the PR, the report says so.
 6. Re-run the check on the Test B PR. The `beacon: missing owner` label goes away.
 
 ---
@@ -568,11 +519,10 @@ Both files are known to Beacon here, so this PR can turn green once the owners a
 | DAG fails: `No such file or directory: data/output/...` | `data/output/.gitkeep` is missing from your repo | Add it (Part 1) |
 | DAG fails: `Permission denied` on `data/output` (Linux) | The Airflow user cannot write to the folder | `chmod -R a+w data` |
 | DAG and task appear but no files | Datasets not declared | Check `inlets` and `outlets` |
-| Two copies of every file in Beacon | Platform names do not match discovery | Use `git` for the input and `airflow` for the output, as discovery names them |
 | `No module named datahub_airflow_plugin` | Wheels not in the image | Put both wheels in `airflow/wheels/`, rebuild |
-| The Action says `BEACON_API_TOKEN secret is not set` | Missing secret, or PR from a fork | Part 8; use a branch in the same repo |
-| `401` from the Action | Beacon API token expired or wrong | Make a new one in Part 7 |
-| Action says "not found in Beacon" for a file you expect | Discovery has not run on the newest commit | Push a commit, sync the discovery source |
+| The Action says `BEACON_API_TOKEN secret is not set` | Missing secret, or PR from a fork | Part 7; use a branch in the same repo |
+| `401` from the Action | Beacon API token expired or wrong | Make a new one in Part 6 |
+| Action says "not found in Beacon" for a file you expect | No DAG run has created it yet | Run the DAG, then re-run the check |
 | No column lineage | Datasets have no full column list | Known limit of this lab |
 | Everything vanished after `docker compose up` in the executor folder | You used a bare `docker compose up` | Always use `./run.sh` there |
 
@@ -592,10 +542,10 @@ Then:
 ## Final check
 
 - [ ] Remote Executor shows healthy, and port 9001 answers
-- [ ] Git discovery shows COMPLETE, and `git:data/input/orders.csv` is in Beacon
+- [ ] `git:data/input/orders.csv` is in Beacon after the first DAG run
 - [ ] `ingestion_accepted_total` goes up after a DAG run
 - [ ] DAG, task, input and output files all show in Beacon
 - [ ] The Beacon API token returns `200`
-- [ ] The Action posts a comment with an Evidence section
-- [ ] The comment lists `orders_report` as downstream impact
+- [ ] The Action writes a report with an Evidence section into the PR description
+- [ ] The report lists `orders_report` as downstream impact
 - [ ] After you add owners, the check passes
