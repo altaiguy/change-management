@@ -365,6 +365,12 @@ Speed it up with:
 docker compose exec airflow airflow dags reserialize
 ```
 
+A DAG can start paused after Airflow is recreated. If a run stays `queued`, unpause it:
+```bash
+docker compose exec airflow airflow dags unpause csv_copy
+docker compose exec airflow airflow dags unpause orders_report
+```
+
 Wait for both to say `success`:
 ```bash
 docker compose exec airflow airflow dags list-runs csv_copy
@@ -406,6 +412,20 @@ orders.csv  ->  copy_orders  ->  orders_clean.csv  ->  build_report  ->  orders_
 ```
 
 The tasks show the owner `airflow`. The plugin sets that by default. It matches no GitHub user, and that is fine.
+
+### About dataset names
+
+Beacon joins two sources of the same dataset only when both give the **same name** (platform + path).
+
+| Asset | Joins? |
+|---|---|
+| DAG and task | Yes. Discovery and the plugin use the same naming rule. |
+| CSV files | Maybe. The name must match in both places. |
+| SQLite tables | No. The plugin names them `orders.public.orders`. Discovery names them `sqlite_default.main.orders`. |
+
+- You may see two entries for one table. That is a known limit of local files and SQLite.
+- A real database (Postgres, Snowflake) gives the same name on both sides. Then they join.
+- No setting fixes this. Do not rename things to force a match.
 
 ### About columns
 
