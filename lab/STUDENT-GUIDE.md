@@ -16,9 +16,6 @@ The answer shows up in your pull request.
  |   DAG csv_copy, DAG orders_report          |          |  Lineage graph    |
  |   + beacon-airflow-plugin                  |          |  Asset owners     |
  |        |  lineage events                   |          |  REST API         |
- |        v                                   |          |                   |
- |  ingress normalizer :9002                  |          |                   |
- |        |                                   |          |                   |
  |        v                                   |  HTTPS   |                   |
  |  Remote Executor :9001  ------------------------------>                   |
  |  (outbound only, polls Beacon)             |  out     |                   |
@@ -122,7 +119,6 @@ AGENT_ID     = <a name you choose, for example lab-agent-01>
    │   ├── Dockerfile
    │   ├── docker-compose.yaml
    │   ├── install-airflow.sh
-   │   ├── scripts/ingress_normalizer.py
    │   └── wheels/                    <- create this folder, put the two .whl files here
    ├── .github/
    │   ├── workflows/beacon-impact.yml
@@ -313,15 +309,8 @@ To revoke: call `DELETE` on the same URL. It stops in about 30 seconds.
 |---|---|
 | Image | `apache/airflow:3.0.6` plus the plugin and the SQLite provider |
 | Plugin | `beacon-airflow-plugin` (module name is still `datahub_airflow_plugin`) |
-| Connection | type `beacon-rest`, id `beacon_rest_default` |
-| Normalizer | small proxy on port 9002 between Airflow and the executor |
+| Connection | type `beacon-rest`, id `beacon_rest_default`, host `https://host.docker.internal:9001` |
 | Airflow UI | `http://localhost:8089` |
-
-Why a normalizer?
-- The plugin and the Beacon controller write the same data in two slightly different shapes.
-- Without the normalizer, Beacon keeps the name of each asset and drops its details.
-- The normalizer fixes the shape, then passes the data to `https://host.docker.internal:9001`.
-- It is a small script: `airflow/scripts/ingress_normalizer.py`.
 
 ### Do it
 
@@ -340,7 +329,7 @@ Why a normalizer?
    ```bash
    ./install-airflow.sh
    ```
-   The script builds the image, starts Airflow and the normalizer, waits, and unpauses both DAGs.
+   The script builds the image, starts Airflow, waits, and unpauses both DAGs.
    It prints the Airflow login at the end.
 5. Stop it later with:
    ```bash
@@ -561,7 +550,6 @@ Both files are known to Beacon here, so this PR can turn green once the owners a
 | DAG and task appear but no files | Datasets not declared | Check `inlets` and `outlets` |
 | Two copies of every file in Beacon | Platform names do not match discovery | Use `git` for the input and `airflow` for the output, as discovery names them |
 | `No module named datahub_airflow_plugin` | Wheels not in the image | Put both wheels in `airflow/wheels/`, rebuild |
-| Only the DAG key shows, no details | Normalizer not in the path | Connection host must be `http://normalizer:9002` |
 | The Action says `BEACON_API_TOKEN secret is not set` | Missing secret, or PR from a fork | Part 8; use a branch in the same repo |
 | `401` from the Action | Beacon API token expired or wrong | Make a new one in Part 7 |
 | Action says "not found in Beacon" for a file you expect | Discovery has not run on the newest commit | Push a commit, sync the discovery source |

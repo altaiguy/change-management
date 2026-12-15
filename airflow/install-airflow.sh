@@ -147,7 +147,7 @@ case "$MODE" in
     preflight
     say "Build the image"
     docker compose build
-    say "Start Airflow and the ingress normalizer"
+    say "Start Airflow"
     docker compose up -d --force-recreate
     wait_for_airflow
     unpause_dags

@@ -5,8 +5,8 @@ services:
     command: standalone
     ports:
       - "${AIRFLOW_UI_PORT:-8089}:8080"
-    depends_on:
-      - normalizer
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__DATAHUB__ENABLED: "true"
@@ -15,17 +15,7 @@ services:
       AIRFLOW__DATAHUB__MATERIALIZE_IOLETS: "false"
       AIRFLOW_CONN_SQLITE_DEFAULT: '{"conn_type":"sqlite","host":"/tmp/orders.db"}'
       BEACON_INGEST_TOKEN: "${BEACON_INGEST_TOKEN}"
-      AIRFLOW_CONN_BEACON_REST_DEFAULT: '{"conn_type":"beacon-rest","host":"http://normalizer:9002","password":"${BEACON_INGEST_TOKEN}"}'
+      AIRFLOW_CONN_BEACON_REST_DEFAULT: '{"conn_type":"beacon-rest","host":"https://host.docker.internal:9001","password":"${BEACON_INGEST_TOKEN}","extra":{"disable_ssl_verification":true}}'
     volumes:
       - ../dags:/opt/airflow/dags
       - ../data:/opt/airflow/data
-
-  normalizer:
-    image: change-management-airflow:3.0.6-beacon
-    entrypoint: ["python", "/opt/airflow/scripts/ingress_normalizer.py"]
-    environment:
-      INGRESS_UPSTREAM: https://host.docker.internal:9001
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    volumes:
-      - ./scripts:/opt/airflow/scripts:ro
