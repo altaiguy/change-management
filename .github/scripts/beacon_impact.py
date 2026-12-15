@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Enrich a pull request with Beacon lineage impact.
+
+For every Airflow DAG file changed in the PR:
+  1. resolve each task of the DAG to its Beacon job
+  2. read upstream and downstream lineage (depth from .github/beacon.json)
+  3. read the owners of every asset in that lineage
+  4. post one comment on the PR, request the owners as reviewers,
+     and flag assets that have no owner
+
+Standard library only. Beacon API: /beacon/api/v2/public (Bearer token).
+"""
+import ast
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from pathlib import Path
+
+MARKER = "<!-- beacon-impact -->"
+ROOT = Path(__file__).resolve().parents[2]
+CFG = json.loads((ROOT / ".github/beacon.json").read_text())
+OWNER_MAP = json.loads((ROOT / ".github/beacon-owners.json").read_text()).get("owners", {})
+
+BEACON = os.environ.get("BEACON_BASE_URL", CFG["base_url"]).rstrip("/") + "/beacon/api/v2/public"
+BEACON_TOKEN = os.environ.get("BEACON_API_TOKEN", "")
+GH_API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+GH_TOKEN = os.environ.get("GITHUB_TOKEN", "")
+REPO = os.environ.get("GITHUB_REPOSITORY", "")
+PR = os.environ.get("PR_NUMBER", "")
+PR_AUTHOR = os.environ.get("PR_AUTHOR", "")
+DEPTH = int(CFG.get("depth", 3))
+
+
+def http(method, url, token, body=None, accept="application/json"):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Accept", accept)
+    if data:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode(errors="replace")
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, {"message": raw[:500]}
+
+
+def beacon(path, **params):
+    q = {k: v for k, v in params.items() if v is not None}
+    url = f"{BEACON}{path}" + ("?" + urllib.parse.urlencode(q) if q else "")
+    status, body = http("GET", url, BEACON_TOKEN)
+    if status != 200:
+        raise RuntimeError(f"Beacon GET {path} returned {status}: {json.dumps(body)[:300]}")
+    return body
+
+
+def gh(method, path, body=None):
+    return http(method, f"{GH_API}/repos/{REPO}{path}", GH_TOKEN, body, "application/vnd.github+json")
+
+
+def enc(urn):
+    return urllib.parse.quote(urn, safe="")
+
+
+# ---------- changed DAGs -> Beacon jobs ----------
+
+def changed_dags():
+    base, head = os.environ["BASE_SHA"], os.environ["HEAD_SHA"]
+    out = subprocess.check_output(
+        ["git", "diff", "--name-only", "--diff-filter=AMR", f"{base}...{head}", "--", "dags"],
+        cwd=ROOT, text=True)
+    return [Path(p) for p in out.splitlines() if p.endswith(".py")]
+
+
+def keyword_values(tree, keyword):
+    """Every string constant passed as keyword=... anywhere in the file."""
+    return [k.value.value for n in ast.walk(tree) if isinstance(n, ast.Call)
+            for k in n.keywords if k.arg == keyword and isinstance(k.value, ast.Constant)
+            and isinstance(k.value.value, str)]
+
+
+def dag_tasks(dag_file):
+    """(dag_id, [task_id]) read from the DAG file. The task id falls back to the function name."""
+    tree = ast.parse((ROOT / dag_file).read_text())
+    dag_ids = keyword_values(tree, "dag_id")
+    task_ids = keyword_values(tree, "task_id")
+    if not dag_ids:
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "DAG" and n.args \
+                    and isinstance(n.args[0], ast.Constant):
+                dag_ids.append(n.args[0].value)
+    return (dag_ids[0] if dag_ids else dag_file.stem), task_ids
+
+
+def resolve_job(dag_id, task_id):
+    """Find the Beacon Airflow job for dag_id / task_id."""
+    flow = f"dataflow:(airflow,{dag_id.lower()},"
+    candidates, cursor = [], None
+    for _ in range(5):
+        page = beacon("/assets", q=dag_id, limit=100, cursor=cursor)
+        candidates += page.get("items", [])
+        cursor = page.get("next_cursor")
+        if not cursor:
+            break
+
+    def score(a):
+        urn = (a.get("urn") or "").lower()
+        s = 0
+        if flow in urn:
+            s += 4
+        if task_id and urn.rstrip(")").endswith("," + task_id.lower()):
+            s += 4
+        if urn.startswith("urn:li:datajob:"):
+            s += 1
+        return s
+
+    ranked = sorted(candidates, key=score, reverse=True)
+    return ranked[0] if ranked and score(ranked[0]) >= 5 else None
+
+
+# ---------- lineage ----------
+
+def hops(root, edges, direction):
+    """Hop distance from root for every asset on one side of the lineage."""
+    step = {}
+    for e in edges:
+        a, b = (e["downstream"], e["upstream"]) if direction == "upstream" else (e["upstream"], e["downstream"])
+        step.setdefault(a, set()).add(b)
+    dist, queue = {root: 0}, deque([root])
+    while queue:
+        cur = queue.popleft()
+        if dist[cur] >= DEPTH:
+            continue
+        for nxt in step.get(cur, ()):
+            if nxt not in dist:
+                dist[nxt] = dist[cur] + 1
+                queue.append(nxt)
+    dist.pop(root)
+    return dist
+
+
+def describe(urn, node, detail):
+    """Readable name, type and platform for a lineage node."""
+    kind = detail.get("sub_type") or detail.get("type") or node.get("type") or ""
+    platform = (detail.get("platform") or node.get("platform") or "").split(":")[-1]
+    name = node.get("name") or detail.get("name") or urn
+    if urn.startswith("urn:li:dataJob:"):
+        # urn:li:dataJob:(urn:li:dataFlow:(<platform>,<flow>,<env>),<task>)
+        inner = urn[urn.index("dataFlow:(") + 10:urn.index(")")]
+        platform, flow = inner.split(",")[0], inner.split(",")[1]
+        task = urn[urn.index(")") + 2:-1].split("/")[-1]
+        name, kind = f"{re.sub(r'^.*\.(?:ec2|com|internal|local)_', '', flow)} / {task}", "Job"
+    elif urn.startswith("urn:li:dataset:"):
+        # urn:li:dataset:(urn:li:dataPlatform:<platform>,<qualified name>,<env>)
+        qualified = urn[urn.index(",") + 1:urn.rindex(",")]
+        platform = platform or urn.split("dataPlatform:")[1].split(",")[0]
+        if platform in ("snowflake", "postgres", "databricks"):
+            name = qualified.upper() if platform == "snowflake" else qualified
+        kind = kind if kind != "dataset" else "Dataset"
+    return name, kind, platform
+
+
+def collapse_queries(edges):
+    """Query nodes are how a table-to-table edge was derived, not assets. Bridge them."""
+    is_q = lambda u: u.startswith("urn:li:query:")
+    ins, outs = {}, {}
+    for e in edges:
+        if is_q(e["downstream"]):
+            ins.setdefault(e["downstream"], []).append(e["upstream"])
+        if is_q(e["upstream"]):
+            outs.setdefault(e["upstream"], []).append(e["downstream"])
+    out = [e for e in edges if not is_q(e["upstream"]) and not is_q(e["downstream"])]
+    for q, ups in ins.items():
+        out += [{"upstream": u, "downstream": d} for u in ups for d in outs.get(q, [])]
+    return out
+
+
+def impact_for(asset):
+    urn = asset["urn"]
+    graph = beacon(f"/lineage/{enc(urn)}", direction="both", depth=DEPTH)
+    nodes = {n["urn"]: n for n in graph.get("nodes", [])}
+    edges = collapse_queries(graph.get("edges", []))
+    if os.environ.get("BEACON_DEBUG"):
+        print("::group::lineage graph"); print(json.dumps(graph)); print("::endgroup::")
+    result = {}
+    for direction in ("upstream", "downstream"):
+        rows = []
+        for u, d in hops(urn, edges, direction).items():
+            node = nodes.get(u, {"urn": u})
+            try:
+                detail = beacon(f"/assets/{enc(u)}")
+            except RuntimeError as err:
+                print(f"::warning::{err}")
+                detail = {}
+            name, kind, platform = describe(u, node, detail)
+            rows.append({"urn": u, "name": name, "type": kind, "platform": platform,
+                         "hop": d, "owners": detail.get("owners") or []})
+        result[direction] = sorted(rows, key=lambda r: (r["hop"], r["type"] == "Job", r["name"]))
+    return result
+
+
+# ---------- owners ----------
+
+def owner_id(urn):
+    return urn.split(":")[-1]
+
+
+_LOGINS = {}
+
+
+def github_login(urn):
+    """GitHub login for a Beacon owner.
+
+    1. explicit entry in .github/beacon-owners.json
+    2. otherwise the Beacon owner id itself (or the part before @ when it is an
+       email), if that is a GitHub login with access to this repository
+    """
+    if urn in _LOGINS:
+        return _LOGINS[urn]
+    oid = owner_id(urn)
+    login = OWNER_MAP.get(urn) or OWNER_MAP.get(oid)
+    if not login:
+        for guess in dict.fromkeys([oid, oid.split("@")[0]]):
+            status, _ = gh("GET", f"/collaborators/{urllib.parse.quote(guess, safe='')}")
+            if status == 204:
+                login = guess
+                break
+    print(f"Beacon owner {urn} -> GitHub {login or 'no match'}")
+    _LOGINS[urn] = login
+    return login
+
+
+def owner_cell(owners):
+    if not owners:
+        return "⚠️ **No owner**"
+    parts = []
+    for o in owners:
+        login = github_login(o["urn"])
+        label = f"@{login}" if login else f"`{owner_id(o['urn'])}`"
+        role = (o.get("ownership_type") or "").split(":")[-1].replace("__system__", "").replace("_", " ")
+        parts.append(f"{label} ({role})" if role else label)
+    return ", ".join(dict.fromkeys(parts))
+
+
+# ---------- output ----------
+
+def table(rows):
+    if not rows:
+        return "_None within depth._\n"
+    out = ["| Hop | Asset | Type | Platform | Owners |", "|:-:|---|---|---|---|"]
+    for r in rows:
+        out.append(f'| {r["hop"]} | `{r["name"]}` | {r["type"]} | {r["platform"]} | {owner_cell(r["owners"])} |')
+    return "\n".join(out) + "\n"
+
+
+def main():
+    if not BEACON_TOKEN:
+        sys.exit("::error::BEACON_API_TOKEN secret is not set on this repository.")
+    dag_files = changed_dags()
+    if not dag_files:
+        print("No DAG files changed.")
+        return
+
+    body = [MARKER, "## Beacon impact analysis", ""]
+    reviewers, unmapped, missing, blockers = set(), set(), [], []
+
+    for dag_file in dag_files:
+        dag_id, task_ids = dag_tasks(dag_file)
+        for task_id in task_ids or [None]:
+            label = f"{dag_id} / {task_id}" if task_id else dag_id
+            body.append(f"### `{label}`  \n<sub>changed in `{dag_file}`</sub>\n")
+            asset = resolve_job(dag_id, task_id)
+            if not asset:
+                body.append(f"> [!CAUTION]\n> `{label}` was not found in Beacon. Lineage impact is unknown.\n")
+                blockers.append(f"{label} (not found in Beacon)")
+                continue
+            detail = beacon(f"/assets/{enc(asset['urn'])}")
+            imp = impact_for(asset)
+            self_row = {"urn": asset["urn"], "name": label, "owners": detail.get("owners") or []}
+            if not self_row["owners"]:
+                blockers.append(label)
+            for r in [self_row] + imp["upstream"] + imp["downstream"]:
+                if not r["owners"]:
+                    missing.append(r)
+                for o in r["owners"]:
+                    login = github_login(o["urn"])
+                    (reviewers if login else unmapped).add(login or owner_id(o["urn"]))
+
+            body.append(f"**Owner of the changed DAG task** (`{label}`): {owner_cell(self_row['owners'])}\n")
+            body.append(f"**Downstream: {len(imp['downstream'])} assets can break** (depth up to {DEPTH})\n")
+            body.append(table(imp["downstream"]))
+            body.append(f"**Upstream: {len(imp['upstream'])} assets feed this task** (depth up to {DEPTH})\n")
+            body.append(table(imp["upstream"]))
+
+    if missing:
+        names = "\n".join(f"> - `{r['name']}`" for r in {r["urn"]: r for r in missing}.values())
+        body.insert(3, f"> [!WARNING]\n> **{len({r['urn'] for r in missing})} affected assets have no owner in Beacon.** "
+                       f"Nobody is accountable for approving their impact.\n{names}\n")
+
+    blocking = bool(blockers) and CFG.get("block_when_changed_asset_has_no_owner", True)
+    if blocking:
+        names = ", ".join(f"`{b}`" for b in blockers)
+        body.insert(3, f"> [!CAUTION]\n> **This PR is blocked.** The DAG task it changes has no owner in Beacon: {names}.\n"
+                       "> Assign an owner to the model in Beacon, then re-run the `Beacon impact analysis` check.\n")
+
+    # request owners as reviewers (GitHub refuses the PR author and non-collaborators)
+    requested, refused = [], []
+    for login in sorted(reviewers - {PR_AUTHOR}):
+        status, resp = gh("POST", f"/pulls/{PR}/requested_reviewers", {"reviewers": [login]})
+        (requested if status == 201 else refused).append(login)
+        if status != 201:
+            print(f"::warning::Could not request @{login}: {status} {json.dumps(resp)[:200]}")
+
+    body.append("### Approvers\n")
+    if requested:
+        body.append("Review requested from asset owners: " + ", ".join(f"@{r}" for r in requested) + "\n")
+    if PR_AUTHOR in reviewers:
+        body.append(f"@{PR_AUTHOR} owns affected assets but is the PR author, so cannot be a reviewer.\n")
+    if refused:
+        body.append("Could not request (not a collaborator on this repo): " + ", ".join(f"`{r}`" for r in refused) + "\n")
+    if unmapped:
+        body.append("Beacon owners with no matching GitHub collaborator (add them to `.github/beacon-owners.json`): "
+                    + ", ".join(f"`{u}`" for u in sorted(unmapped)) + "\n")
+    if not (requested or refused or unmapped or PR_AUTHOR in reviewers):
+        body.append("No owners found to request.\n")
+    body.append(f"<sub>Source: Beacon REST API, lineage depth {DEPTH} · commit {os.environ['HEAD_SHA'][:7]}</sub>")
+    text = "\n".join(body)
+
+    # one comment per PR, updated on every push
+    _, comments = gh("GET", f"/issues/{PR}/comments?per_page=100")
+    existing = next((c for c in comments or [] if MARKER in (c.get("body") or "")), None)
+    if existing:
+        status, resp = gh("PATCH", f"/issues/comments/{existing['id']}", {"body": text})
+    else:
+        status, resp = gh("POST", f"/issues/{PR}/comments", {"body": text})
+    if status not in (200, 201):
+        sys.exit(f"::error::Could not write PR comment: {status} {json.dumps(resp)[:300]}")
+
+    label = CFG.get("missing_owner_label")
+    if label:
+        if missing:
+            gh("POST", "/labels", {"name": label, "color": "D93F0B", "description": "Beacon: an affected asset has no owner"})
+            gh("POST", f"/issues/{PR}/labels", {"labels": [label]})
+        else:
+            gh("DELETE", f"/issues/{PR}/labels/{urllib.parse.quote(label)}")
+
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        Path(summary).write_text(text)
+
+    if blocking:
+        sys.exit("::error title=Changed DAG task has no owner in Beacon::"
+                 + ", ".join(blockers) + " has no owner in Beacon. Assign an owner, then re-run this check.")
+
+
+if __name__ == "__main__":
+    main()
