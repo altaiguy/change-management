@@ -2,7 +2,7 @@
 """Enrich a pull request with Beacon lineage impact.
 
 For every Airflow DAG file changed in the PR:
-  1. resolve each task of the DAG to its Beacon job
+  1. read the files the DAG declares as inlets and outlets and resolve each to a Beacon dataset
   2. read upstream and downstream lineage (depth from .github/beacon.json)
   3. read the owners of every asset in that lineage
   4. post one comment on the PR, request the owners as reviewers,
@@ -76,57 +76,49 @@ def enc(urn):
 # ---------- changed DAGs -> Beacon jobs ----------
 
 def changed_dags():
+    """DAG files changed in the PR, plus DAGs that declare a changed data file as an inlet or outlet."""
     base, head = os.environ["BASE_SHA"], os.environ["HEAD_SHA"]
     out = subprocess.check_output(
-        ["git", "diff", "--name-only", "--diff-filter=AMR", f"{base}...{head}", "--", "dags"],
-        cwd=ROOT, text=True)
-    return [Path(p) for p in out.splitlines() if p.endswith(".py")]
+        ["git", "diff", "--name-only", "--diff-filter=AMR", f"{base}...{head}"], cwd=ROOT, text=True)
+    changed = set(out.splitlines())
+    dags = {Path(p) for p in changed if p.startswith("dags/") and p.endswith(".py")}
+    for dag_file in sorted((ROOT / "dags").glob("**/*.py")):
+        relative = dag_file.relative_to(ROOT)
+        if any(path in changed for _, path in dag_datasets(relative)):
+            dags.add(relative)
+    return sorted(dags)
 
 
-def keyword_values(tree, keyword):
-    """Every string constant passed as keyword=... anywhere in the file."""
-    return [k.value.value for n in ast.walk(tree) if isinstance(n, ast.Call)
-            for k in n.keywords if k.arg == keyword and isinstance(k.value, ast.Constant)
-            and isinstance(k.value.value, str)]
-
-
-def dag_tasks(dag_file):
-    """(dag_id, [task_id]) read from the DAG file. The task id falls back to the function name."""
+def dag_datasets(dag_file):
+    """(role, path) for every Dataset("platform", "path") the DAG file declares as inlets or outlets."""
     tree = ast.parse((ROOT / dag_file).read_text())
-    dag_ids = keyword_values(tree, "dag_id")
-    task_ids = keyword_values(tree, "task_id")
-    if not dag_ids:
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "DAG" and n.args \
-                    and isinstance(n.args[0], ast.Constant):
-                dag_ids.append(n.args[0].value)
-    return (dag_ids[0] if dag_ids else dag_file.stem), task_ids
+    found = []
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        for kw in call.keywords:
+            if kw.arg in ("inlets", "outlets") and isinstance(kw.value, (ast.List, ast.Tuple)):
+                for item in kw.value.elts:
+                    if (isinstance(item, ast.Call) and len(item.args) >= 2
+                            and isinstance(item.args[1], ast.Constant)):
+                        found.append(("input" if kw.arg == "inlets" else "output", item.args[1].value))
+    return list(dict.fromkeys(found))
 
 
-def resolve_job(dag_id, task_id):
-    """Find the Beacon Airflow job for dag_id / task_id."""
-    flow = f"dataflow:(airflow,{dag_id.lower()},"
+def resolve_dataset(path):
+    """Find the Beacon dataset whose name is this file path (any platform)."""
+    want = path.lower()
     candidates, cursor = [], None
     for _ in range(5):
-        page = beacon("/assets", q=dag_id, limit=100, cursor=cursor)
+        page = beacon("/assets", q=Path(path).name, limit=100, cursor=cursor)
         candidates += page.get("items", [])
         cursor = page.get("next_cursor")
         if not cursor:
             break
-
-    def score(a):
-        urn = (a.get("urn") or "").lower()
-        s = 0
-        if flow in urn:
-            s += 4
-        if task_id and urn.rstrip(")").endswith("," + task_id.lower()):
-            s += 4
-        if urn.startswith("urn:li:datajob:"):
-            s += 1
-        return s
-
-    ranked = sorted(candidates, key=score, reverse=True)
-    return ranked[0] if ranked and score(ranked[0]) >= 5 else None
+    exact = [a for a in candidates
+             if (a.get("urn") or "").lower().startswith("urn:li:dataset:(")
+             and f",{want}," in (a.get("urn") or "").lower()]
+    return exact[0] if exact else None
 
 
 # ---------- lineage ----------
@@ -276,20 +268,23 @@ def main():
     reviewers, unmapped, missing, blockers = set(), set(), [], []
 
     for dag_file in dag_files:
-        dag_id, task_ids = dag_tasks(dag_file)
-        for task_id in task_ids or [None]:
-            label = f"{dag_id} / {task_id}" if task_id else dag_id
-            body.append(f"### `{label}`  \n<sub>changed in `{dag_file}`</sub>\n")
-            asset = resolve_job(dag_id, task_id)
+        declared = dag_datasets(dag_file)
+        body.append(f"### `{dag_file}`\n")
+        if not declared:
+            body.append("> [!NOTE]\n> No `inlets` or `outlets` found in this DAG, so there is nothing to look up in Beacon.\n")
+            continue
+        for role, path in declared:
+            body.append(f"#### {role}: `{path}`\n")
+            asset = resolve_dataset(path)
             if not asset:
-                body.append(f"> [!CAUTION]\n> `{label}` was not found in Beacon. Lineage impact is unknown.\n")
-                blockers.append(f"{label} (not found in Beacon)")
+                body.append(f"> [!CAUTION]\n> `{path}` was not found in Beacon. Lineage impact is unknown.\n")
+                blockers.append(f"{path} (not found in Beacon)")
                 continue
             detail = beacon(f"/assets/{enc(asset['urn'])}")
             imp = impact_for(asset)
-            self_row = {"urn": asset["urn"], "name": label, "owners": detail.get("owners") or []}
+            self_row = {"urn": asset["urn"], "name": path, "owners": detail.get("owners") or []}
             if not self_row["owners"]:
-                blockers.append(label)
+                blockers.append(path)
             for r in [self_row] + imp["upstream"] + imp["downstream"]:
                 if not r["owners"]:
                     missing.append(r)
@@ -297,10 +292,10 @@ def main():
                     login = github_login(o["urn"])
                     (reviewers if login else unmapped).add(login or owner_id(o["urn"]))
 
-            body.append(f"**Owner of the changed DAG task** (`{label}`): {owner_cell(self_row['owners'])}\n")
+            body.append(f"**Owner**: {owner_cell(self_row['owners'])}\n")
             body.append(f"**Downstream: {len(imp['downstream'])} assets can break** (depth up to {DEPTH})\n")
             body.append(table(imp["downstream"]))
-            body.append(f"**Upstream: {len(imp['upstream'])} assets feed this task** (depth up to {DEPTH})\n")
+            body.append(f"**Upstream: {len(imp['upstream'])} assets feed it** (depth up to {DEPTH})\n")
             body.append(table(imp["upstream"]))
 
     if missing:
@@ -311,7 +306,7 @@ def main():
     blocking = bool(blockers) and CFG.get("block_when_changed_asset_has_no_owner", True)
     if blocking:
         names = ", ".join(f"`{b}`" for b in blockers)
-        body.insert(3, f"> [!CAUTION]\n> **This PR is blocked.** The DAG task it changes has no owner in Beacon: {names}.\n"
+        body.insert(3, f"> [!CAUTION]\n> **This PR is blocked.** A dataset this DAG reads or writes has no owner in Beacon: {names}.\n"
                        "> Assign an owner to the model in Beacon, then re-run the `Beacon impact analysis` check.\n")
 
     # request owners as reviewers (GitHub refuses the PR author and non-collaborators)
@@ -360,7 +355,7 @@ def main():
         Path(summary).write_text(text)
 
     if blocking:
-        sys.exit("::error title=Changed DAG task has no owner in Beacon::"
+        sys.exit("::error title=Dataset of the changed DAG has no owner in Beacon::"
                  + ", ".join(blockers) + " has no owner in Beacon. Assign an owner, then re-run this check.")
 
 
