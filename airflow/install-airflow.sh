@@ -61,7 +61,7 @@ check_executor() {
   health=$(curl -sk --max-time 5 "https://localhost:${INGRESS_PORT}/health" || true)
   if [ -z "$health" ]; then
     bad "nothing answers on https://localhost:${INGRESS_PORT}/health"
-    info "start the Remote Executor first (see the student guide, part 3)"
+    info "start the Remote Executor first (see the student guide, part 2)"
     return
   fi
   ok "executor answered"
