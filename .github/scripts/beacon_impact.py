@@ -5,7 +5,7 @@ For every Airflow DAG file changed in the PR:
   1. read the files the DAG declares as inlets and outlets and resolve each to a Beacon dataset
   2. read upstream and downstream lineage (depth from .github/beacon.json)
   3. read the owners of every asset in that lineage
-  4. post one comment on the PR, request the owners as reviewers,
+  4. write the result into the PR description, request the owners as reviewers,
      and flag assets that have no owner
 
 Standard library only. Beacon API: /beacon/api/v2/public (Bearer token).
@@ -13,16 +13,19 @@ Standard library only. Beacon API: /beacon/api/v2/public (Bearer token).
 import ast
 import json
 import os
-import re
 import subprocess
 import sys
 import urllib.error
+import hashlib
+import time
 import urllib.parse
 import urllib.request
 from collections import deque
 from pathlib import Path
 
 MARKER = "<!-- beacon-impact -->"
+BLOCK_END = "<!-- /beacon-impact -->"
+BODY_LIMIT = 60000
 ROOT = Path(__file__).resolve().parents[2]
 CFG = json.loads((ROOT / ".github/beacon.json").read_text())
 OWNER_MAP = json.loads((ROOT / ".github/beacon-owners.json").read_text()).get("owners", {})
@@ -35,7 +38,7 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "")
 PR = os.environ.get("PR_NUMBER", "")
 PR_AUTHOR = os.environ.get("PR_AUTHOR", "")
 DEPTH = int(CFG.get("depth", 3))
-
+CALLS = []
 
 def http(method, url, token, body=None, accept="application/json"):
     data = json.dumps(body).encode() if body is not None else None
@@ -56,13 +59,31 @@ def http(method, url, token, body=None, accept="application/json"):
             return e.code, {"message": raw[:500]}
 
 
+def summarize(body):
+    if not isinstance(body, dict):
+        return ""
+    if "edges" in body:
+        return f"{len(body.get('nodes', []))} nodes, {len(body['edges'])} edges"
+    if "items" in body:
+        return f"{len(body['items'])} items"
+    return f"owners: {len(body.get('owners') or [])}" if "owners" in body else ""
+
+
 def beacon(path, **params):
     q = {k: v for k, v in params.items() if v is not None}
     url = f"{BEACON}{path}" + ("?" + urllib.parse.urlencode(q) if q else "")
+    started = time.time()
     status, body = http("GET", url, BEACON_TOKEN)
+    CALLS.append({"url": url, "status": status, "ms": int((time.time() - started) * 1000),
+                  "digest": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:10],
+                  "shape": summarize(body)})
     if status != 200:
         raise RuntimeError(f"Beacon GET {path} returned {status}: {json.dumps(body)[:300]}")
     return body
+
+
+def mask(token):
+    return f"****{token[-4:]} (sha256 {hashlib.sha256(token.encode()).hexdigest()[:8]})" if token else "(none)"
 
 
 def gh(method, path, body=None):
@@ -152,13 +173,13 @@ def describe(urn, node, detail):
         inner = urn[urn.index("dataFlow:(") + 10:urn.index(")")]
         platform, flow = inner.split(",")[0], inner.split(",")[1]
         task = urn[urn.index(")") + 2:-1].split("/")[-1]
-        name, kind = f"{re.sub(r'^.*\.(?:ec2|com|internal|local)_', '', flow)} / {task}", "Job"
+        name, kind = f"{flow} / {task}", "Job"
     elif urn.startswith("urn:li:dataset:"):
         # urn:li:dataset:(urn:li:dataPlatform:<platform>,<qualified name>,<env>)
         qualified = urn[urn.index(",") + 1:urn.rindex(",")]
         platform = platform or urn.split("dataPlatform:")[1].split(",")[0]
-        if platform in ("snowflake", "postgres", "databricks"):
-            name = qualified.upper() if platform == "snowflake" else qualified
+        if name.startswith("urn:li:dataPlatform:"):
+            name = qualified
         kind = kind if kind != "dataset" else "Dataset"
     return name, kind, platform
 
@@ -178,7 +199,39 @@ def collapse_queries(edges):
     return out
 
 
-def impact_for(asset):
+def bridge_jobs(edges):
+    """Job nodes are how a dataset edge was made, not assets. Connect their inputs to their outputs."""
+    is_job = lambda u: u.startswith("urn:li:dataJob:")
+    ins, outs = {}, {}
+    for e in edges:
+        if is_job(e["downstream"]):
+            ins.setdefault(e["downstream"], []).append(e["upstream"])
+        if is_job(e["upstream"]):
+            outs.setdefault(e["upstream"], []).append(e["downstream"])
+    kept = [e for e in edges if not is_job(e["upstream"]) and not is_job(e["downstream"])]
+    for job, ups in ins.items():
+        kept += [{"upstream": u, "downstream": d} for u in ups for d in outs.get(job, [])]
+    return [dict(t) for t in {tuple(sorted(e.items())) for e in kept}]
+
+
+def internal_datasets(edges, inputs, outputs):
+    """Datasets touched only by the DAG's own jobs (jobs that write its outputs or read its inputs) and not declared by the DAG: working tables inside a task."""
+    declared = inputs | outputs
+    own_jobs = {e["upstream"] for e in edges if e["downstream"] in outputs and e["upstream"].startswith("urn:li:dataJob:")}
+    own_jobs |= {e["downstream"] for e in edges if e["upstream"] in inputs and e["downstream"].startswith("urn:li:dataJob:")}
+    touching = {}
+    for e in edges:
+        for node, other in ((e["upstream"], e["downstream"]), (e["downstream"], e["upstream"])):
+            touching.setdefault(node, set()).add(other)
+    return {n for n, others in touching.items()
+            if n.startswith("urn:li:dataset:") and n not in declared and others <= own_jobs}
+
+
+def platform_of(urn):
+    return urn.split("dataPlatform:")[1].split(",")[0] if urn.startswith("urn:li:dataset:") else ""
+
+
+def impact_for(asset, inputs=frozenset(), outputs=frozenset()):
     urn = asset["urn"]
     graph = beacon(f"/lineage/{enc(urn)}", direction="both", depth=DEPTH)
     nodes = {n["urn"]: n for n in graph.get("nodes", [])}
@@ -186,9 +239,14 @@ def impact_for(asset):
     if os.environ.get("BEACON_DEBUG"):
         print("::group::lineage graph"); print(json.dumps(graph)); print("::endgroup::")
     result = {}
+    internal = internal_datasets(graph.get("edges", []), inputs, outputs)
     for direction in ("upstream", "downstream"):
         rows = []
-        for u, d in hops(urn, edges, direction).items():
+        reach = hops(urn, bridge_jobs(edges), direction)
+        reach.update({u: d for u, d in hops(urn, edges, direction).items() if u.startswith("urn:li:dataJob:")})
+        for u, d in reach.items():
+            if u in internal:
+                continue
             node = nodes.get(u, {"urn": u})
             try:
                 detail = beacon(f"/assets/{enc(u)}")
@@ -256,6 +314,18 @@ def table(rows):
     return "\n".join(out) + "\n"
 
 
+def put_in_description(description, text):
+    """Replace the block between the markers, or append it. The author's own text is kept."""
+    if len(text) > BODY_LIMIT:
+        text = text[:BODY_LIMIT] + "\n\n_Report cut: it was too long for a PR description. See the job summary of this run._"
+    block = f"{MARKER}\n{text}\n{BLOCK_END}"
+    start = description.find(MARKER)
+    end = description.find(BLOCK_END, start) if start >= 0 else -1
+    if start >= 0 and end >= 0:
+        return description[:start] + block + description[end + len(BLOCK_END):]
+    return (description.rstrip() + "\n\n" if description.strip() else "") + block
+
+
 def main():
     if not BEACON_TOKEN:
         sys.exit("::error::BEACON_API_TOKEN secret is not set on this repository.")
@@ -264,24 +334,37 @@ def main():
         print("No DAG files changed.")
         return
 
-    body = [MARKER, "## Beacon impact analysis", ""]
+    body = ["## Beacon impact analysis", ""]
     reviewers, unmapped, missing, blockers = set(), set(), [], []
 
     for dag_file in dag_files:
         declared = dag_datasets(dag_file)
-        body.append(f"### `{dag_file}`\n")
+        reads = [p for r, p in declared if r == "input"]
+        writes = [p for r, p in declared if r == "output"]
         if not declared:
-            body.append("> [!NOTE]\n> No `inlets` or `outlets` found in this DAG, so there is nothing to look up in Beacon.\n")
+            body.append(f"### `{dag_file}`\n\n> [!NOTE]\n> No `inlets` or `outlets` found in this DAG, so there is nothing to look up in Beacon.\n")
             continue
+        found = {path: resolve_dataset(path) for _, path in declared}
+        unknown = [p for p in reads if not found[p]]
+        body.append(f"### `{dag_file}`\n")
+        body.append("**Reads** " + ", ".join(f"`{p}`" + (" (new, not in Beacon)" if p in unknown else "") for p in reads)
+                    + "  \n**Writes** " + ", ".join(f"`{p}`" for p in writes) + "\n")
+        if unknown:
+            blockers += [f"{p} (not found in Beacon)" for p in unknown]
+            body.append("> [!WARNING]\n> **Beacon has no lineage for " + ", ".join(f"`{p}`" for p in unknown)
+                        + ".** What it feeds is unknown until the DAG runs. Treat everything this DAG writes as impacted: "
+                        + ", ".join(f"`{p}`" for p in writes) + ".\n")
+
+        in_urns = {found[p]["urn"] for p in reads if found[p]}
+        out_urns = {found[p]["urn"] for p in writes if found[p]}
+        impacts, tables = {}, []
         for role, path in declared:
-            body.append(f"#### {role}: `{path}`\n")
-            asset = resolve_dataset(path)
+            asset = found[path]
             if not asset:
-                body.append(f"> [!CAUTION]\n> `{path}` was not found in Beacon. Lineage impact is unknown.\n")
-                blockers.append(f"{path} (not found in Beacon)")
                 continue
             detail = beacon(f"/assets/{enc(asset['urn'])}")
-            imp = impact_for(asset)
+            imp = impact_for(asset, in_urns, out_urns)
+            impacts[path] = imp
             self_row = {"urn": asset["urn"], "name": path, "owners": detail.get("owners") or []}
             if not self_row["owners"]:
                 blockers.append(path)
@@ -291,12 +374,23 @@ def main():
                 for o in r["owners"]:
                     login = github_login(o["urn"])
                     (reviewers if login else unmapped).add(login or owner_id(o["urn"]))
+            tables.append((role, path, self_row, imp))
 
-            body.append(f"**Owner**: {owner_cell(self_row['owners'])}\n")
-            body.append(f"**Downstream: {len(imp['downstream'])} assets can break** (depth up to {DEPTH})\n")
-            body.append(table(imp["downstream"]))
-            body.append(f"**Upstream: {len(imp['upstream'])} assets feed it** (depth up to {DEPTH})\n")
+        body.append("#### Downstream impact\n")
+        for role, path, self_row, imp in tables:
+            if role != "output":
+                continue
+            if imp["downstream"]:
+                body.append(f"**{len(imp['downstream'])} assets can break** when `{path}` changes (owner: {owner_cell(self_row['owners'])})\n")
+                body.append(table(imp["downstream"]))
+            else:
+                body.append(f"Nothing in Beacon reads `{path}` (depth {DEPTH}). Owner: {owner_cell(self_row['owners'])}\n")
+
+        body.append("<details><summary>Upstream lineage as Beacon recorded it before this change</summary>\n")
+        for role, path, self_row, imp in tables:
+            body.append(f"**`{path}`**\n")
             body.append(table(imp["upstream"]))
+        body.append("</details>\n")
 
     if missing:
         names = "\n".join(f"> - `{r['name']}`" for r in {r["urn"]: r for r in missing}.values())
@@ -317,6 +411,14 @@ def main():
         if status != 201:
             print(f"::warning::Could not request @{login}: {status} {json.dumps(resp)[:200]}")
 
+    body.append("### Evidence: Beacon API calls made by this check\n")
+    body.append(f"Base `{BEACON}` · header `Authorization: Bearer {mask(BEACON_TOKEN)}` · "
+                f"run {time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime())} · every table above is built from these responses only.\n")
+    body.append("<details><summary>" + f"{len(CALLS)} calls" + "</summary>\n")
+    body.append("| # | Request | HTTP | ms | Response | sha256 |\n|:-:|---|:-:|--:|---|---|")
+    for i, c in enumerate(CALLS, 1):
+        body.append(f"| {i} | `GET {urllib.parse.unquote(c['url'].replace(BEACON, ''))}` | {c['status']} | {c['ms']} | {c['shape']} | `{c['digest']}` |")
+    body.append("\n</details>\n")
     body.append("### Approvers\n")
     if requested:
         body.append("Review requested from asset owners: " + ", ".join(f"@{r}" for r in requested) + "\n")
@@ -332,15 +434,18 @@ def main():
     body.append(f"<sub>Source: Beacon REST API, lineage depth {DEPTH} · commit {os.environ['HEAD_SHA'][:7]}</sub>")
     text = "\n".join(body)
 
-    # one comment per PR, updated on every push
+    status, pr = gh("GET", f"/pulls/{PR}")
+    if status != 200:
+        sys.exit(f"::error::Could not read PR {PR}: {status} {json.dumps(pr)[:300]}")
+    status, resp = gh("PATCH", f"/pulls/{PR}", {"body": put_in_description(pr.get("body") or "", text)})
+    if status != 200:
+        sys.exit(f"::error::Could not write PR description: {status} {json.dumps(resp)[:300]}")
+
+    # remove the comment older versions of this check posted
     _, comments = gh("GET", f"/issues/{PR}/comments?per_page=100")
-    existing = next((c for c in comments or [] if MARKER in (c.get("body") or "")), None)
-    if existing:
-        status, resp = gh("PATCH", f"/issues/comments/{existing['id']}", {"body": text})
-    else:
-        status, resp = gh("POST", f"/issues/{PR}/comments", {"body": text})
-    if status not in (200, 201):
-        sys.exit(f"::error::Could not write PR comment: {status} {json.dumps(resp)[:300]}")
+    for c in comments or []:
+        if (c.get("body") or "").startswith(MARKER) and BLOCK_END not in c["body"]:
+            gh("DELETE", f"/issues/comments/{c['id']}")
 
     label = CFG.get("missing_owner_label")
     if label:
