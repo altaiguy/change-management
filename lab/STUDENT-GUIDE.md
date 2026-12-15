@@ -58,7 +58,7 @@ You will meet four different tokens. Do not mix them up.
 | Bootstrap token | long string, one use | Beacon: Remote Executors, Create Token | `run.sh` on your laptop | Register the Remote Executor |
 | Ingestion token | `bdi_...` | Beacon: Remote Executors, Agent Detail | Airflow plugin | Send lineage in |
 | Beacon API token | long string | Beacon: Settings, Access Tokens | GitHub Action | Read lineage out |
-| GitHub token | `ghp_...` | GitHub settings | You, for `git push` | Push code |
+| GitHub token | `github_pat_...` | GitHub: Settings, Developer settings (see "Make a GitHub token") | You, for `git push` | Push code |
 
 Rules:
 - Never put a token in a file in git.
@@ -84,10 +84,92 @@ The plugin is **not** on PyPI. Use only the wheels from your instructor.
 Write these down. You will use them often:
 
 ```
-TENANT_URL   = https://<your-tenant>.platform.bmc.com
-TENANT_ID    = <your tenant id>
-AGENT_ID     = <a name you choose, for example lab-agent-01>
+TENANT_URL     = https://<your-tenant>.platform.bmc.com
+TENANT_ID      = <your tenant id>
+AGENT_ID       = <a name you choose, for example lab-agent-01>
+CLOUD_ENDPOINT = https://<your-tenant>.platform.bmc.com/beacon/agent-controller
 ```
+
+`CLOUD_ENDPOINT` is the tenant URL plus `/beacon/agent-controller`.
+`run.sh` needs this one, not the plain tenant URL.
+
+Example for tenant `se1`:
+
+```
+TENANT_URL     = https://se1.platform.bmc.com
+TENANT_ID      = se1
+CLOUD_ENDPOINT = https://se1.platform.bmc.com/beacon/agent-controller
+```
+
+### Make a GitHub token
+
+**Goal:** a token so `git push` works. GitHub no longer accepts your password.
+
+You have two ways. Pick one.
+
+**Way 1. Easiest: GitHub CLI**
+
+```bash
+gh auth login
+```
+
+Choose **GitHub.com**, then **HTTPS**, then **Login with a web browser**.
+No token to copy. Skip the rest of this section.
+
+**Way 2. Fine-grained token**
+
+Make it **after** you create the repo in Part 1, step 1. The token is tied to that repo.
+
+1. On github.com, click your photo (top right), then **Settings**.
+2. At the bottom of the left menu, click **Developer settings**.
+3. Click **Personal access tokens**, then **Fine-grained tokens**.
+4. Click **Generate new token**.
+5. Fill in the form:
+
+   | Field | Value |
+   |---|---|
+   | Token name | `change-management-lab` |
+   | Expiration | 7 days (or the length of the class) |
+   | Resource owner | Your own account |
+   | Repository access | **Only select repositories**, then pick `change-management` |
+
+6. Open **Repository permissions**. Set only these:
+
+   | Permission | Access | Why |
+   |---|---|---|
+   | **Contents** | **Read and write** | Required for `git push` |
+   | **Workflows** | **Read and write** | Required to push files in `.github/workflows/` |
+   | **Pull requests** | **Read and write** | To open a PR with `gh pr create` |
+   | **Secrets** | **Read and write** | Only for `gh secret set` in Part 7 |
+   | Metadata | Read-only | Added for you. You cannot remove it. |
+
+   Leave every other permission at **No access**.
+   Do not touch **Account permissions**.
+
+7. Click **Generate token**.
+8. Copy it now. It starts with `github_pat_`. GitHub shows it **once**.
+
+Use it on the first `git push`:
+
+```
+Username: <your GitHub username>
+Password: <paste the github_pat_ token>
+```
+
+Common problems:
+
+| What you see | Why | Fix |
+|---|---|---|
+| `Password authentication is not supported` | You typed your GitHub password | Paste the token instead |
+| `403` or `Permission denied` on push | **Contents** is not **Read and write**, or wrong repo selected | Edit the token. Fix the permission or repository |
+| `refusing to allow a Personal Access Token to create or update workflow ... without workflow scope` | **Workflows** permission is missing | Edit the token. Set **Workflows** to **Read and write** |
+| `Repository not found` | Token cannot see the repo | Edit the token. Add `change-management` under **Repository access** |
+| `401` after a few days | Token expired | Make a new one |
+
+A **classic** token also works: **Tokens (classic)**, scopes `repo` and `workflow`.
+Fine-grained is safer because it only reaches one repo.
+
+When the class is over, delete the token in the same place.
 
 ---
 
@@ -203,9 +285,25 @@ chmod +x install.sh run.sh
   --agent-id   "$AGENT_ID" \
   --agent-name "Lab agent" \
   --tenant-id  "$TENANT_ID" \
-  --cloud-endpoint "$TENANT_URL" \
+  --cloud-endpoint "$CLOUD_ENDPOINT" \
   --bootstrap-token "<paste the bootstrap token>"
 ```
+
+The same command on one line, with example values (tenant `se1`):
+
+```bash
+./run.sh --agent-id lab-agent-01 --tenant-id se1 --agent-name "Lab agent" --bootstrap-token <paste the bootstrap token> --cloud-endpoint https://se1.platform.bmc.com/beacon/agent-controller
+```
+
+All five flags are required:
+
+| Flag | Value |
+|---|---|
+| `--agent-id` | Your `AGENT_ID`. Same one you typed when you created the token. |
+| `--tenant-id` | Your `TENANT_ID` |
+| `--agent-name` | Any friendly name. Use quotes if it has spaces. |
+| `--bootstrap-token` | The one-use token from 2.1 |
+| `--cloud-endpoint` | `https://<your-tenant>.platform.bmc.com/beacon/agent-controller` |
 
 Rules for this step:
 - Always start the stack with `./run.sh`.
