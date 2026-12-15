@@ -345,7 +345,7 @@ These are already set in `docker-compose.yaml`:
 | `AIRFLOW__DATAHUB__ENABLED` | `true` | Turn the plugin on |
 | `AIRFLOW__DATAHUB__CONN_ID` | `beacon_rest_default` | Which connection to use |
 | `AIRFLOW__DATAHUB__CAPTURE_EXECUTIONS` | `true` | Send DAG and task runs |
-| `AIRFLOW__DATAHUB__MATERIALIZE_IOLETS` | `false` | The ingress cannot be read back, so do not try |
+| `AIRFLOW__DATAHUB__MATERIALIZE_IOLETS` | `true` | The plugin creates every dataset you list in `inlets` and `outlets`. It only writes, so it works through the ingress |
 
 The connection reads your token from `BEACON_INGEST_TOKEN`. The token is never written to a file.
 If you open a new terminal, export the token again. Docker warns about an empty `BEACON_INGEST_TOKEN` otherwise.
