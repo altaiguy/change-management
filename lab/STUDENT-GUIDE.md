@@ -594,20 +594,44 @@ The check stays **red** on this PR, on purpose. It is blocked because `returns.c
 Adding owners does not turn this PR green, because the new file is still unknown to Beacon.
 Close this PR when you are done reading it. Then go back to `main` (`git checkout main`) before Test B.
 
-### Test B. A change to the data file
+### Test B. Change the task file again, this time with known files
 
-The workflow also starts when a file under `data/` changes.
-```bash
-git checkout main && git pull
-git checkout -b test/change-data
-echo "5,hooli,99.99,shipped" >> data/input/orders.csv
-git add -A && git commit -m "Change orders.csv" && git push -u origin test/change-data
-gh pr create --fill
-```
+**Goal:** a pull request that Beacon knows everything about. It turns green once the owners are set (Part 9).
 
-The new row has the same four columns as the file: `order_id,customer,amount,status`.
-The Action finds the DAG that declares that file, then runs the same lookup.
-Both files are known to Beacon here, so this PR can turn green once the owners are set (Part 9).
+The task still reads `orders.csv`. Only a comment is added. Both files are already in Beacon.
+
+1. Go back to `main` and make a new branch:
+   ```bash
+   git checkout main && git pull
+   git checkout -b test/task-comment
+   ```
+2. Add one comment line to the task file:
+   ```bash
+   echo "# lab test: harmless change" >> dags/csv_copy_dag.py
+   ```
+3. Check it. You must see one added line:
+   ```bash
+   git diff
+   ```
+4. Commit, push, and open the pull request:
+   ```bash
+   git add dags/csv_copy_dag.py
+   git commit -m "csv_copy: add a comment"
+   git push -u origin test/task-comment
+   gh pr create --base main --title "csv_copy: add a comment" --body "Lab test"
+   ```
+5. Wait about a minute. Open the PR, **Conversation** tab, and read the report at the bottom of the description.
+
+You should see:
+
+| Part of the report | What it means |
+|---|---|
+| **Reads** `orders.csv`, no "new" tag | Beacon knows the file |
+| No yellow warning about missing lineage | Nothing is unknown |
+| **Downstream impact** lists `orders_report.csv` and `build_report` | What can break |
+| Red **blocked** box naming `orders.csv` and `orders_clean.csv` | They have no owner yet. Part 9 fixes this |
+
+---
 
 ---
 
