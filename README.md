@@ -14,7 +14,7 @@ When a PR touches `dags/**/*.py`, the `Beacon impact analysis` workflow:
 2. Finds the matching Airflow job in Beacon.
 3. Reads upstream and downstream lineage (depth in `.github/beacon.json`).
 4. Reads the owners of every asset in that lineage.
-5. Posts one PR comment, requests the owners as reviewers, and flags assets with no owner.
+5. Writes the report into the PR description, requests the owners as reviewers, and flags assets with no owner.
 6. Fails the check when the changed task has no owner in Beacon, or is not in Beacon.
 
 ## Setup

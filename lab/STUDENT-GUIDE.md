@@ -76,10 +76,10 @@ You need:
 | A GitHub account | github.com |
 | Beacon tenant URL, tenant id, and a login with Editor or Admin | Instructor |
 | Remote Executor package (`beacon-remote-agent-split-...`) | Instructor, or **Download Agent** on the Remote Executors page |
-| Plugin wheels: `beacon_airflow_plugin-*.whl` and `acryl_datahub-*.whl` | Instructor |
+| Plugin wheel: `beacon_airflow_plugin-*.whl` | In the starter files, under `airflow/wheels/` |
 | Starter repo files | Instructor |
 
-The plugin is **not** on PyPI. Use only the wheels from your instructor.
+The plugin is **not** on PyPI. Use only the wheel that comes with the starter files.
 
 Write these down. You will use them often:
 
@@ -197,7 +197,7 @@ When the class is over, delete the token in the same place.
    │   ├── Dockerfile
    │   ├── docker-compose.yaml
    │   ├── install-airflow.sh
-   │   └── wheels/                    <- create this folder, put the two .whl files here
+   │   └── wheels/                    <- holds the one Beacon plugin .whl. It comes with the starter files
    ├── .github/
    │   ├── workflows/beacon-impact.yml
    │   ├── scripts/beacon_impact.py
@@ -206,8 +206,7 @@ When the class is over, delete the token in the same place.
    └── .gitignore
    ```
 
-4. Make the wheels folder: `mkdir -p airflow/wheels`.
-5. Set your tenant in `.github/beacon.json`:
+4. Set your tenant in `.github/beacon.json`:
    ```json
    {
      "base_url": "https://<your-tenant>.platform.bmc.com",
@@ -216,13 +215,12 @@ When the class is over, delete the token in the same place.
      "missing_owner_label": "beacon: missing owner"
    }
    ```
-6. Check `.gitignore` has these lines:
+5. Check `.gitignore` has these lines:
    ```
    data/output/*.csv
-   airflow/wheels/
    .env
    ```
-7. Commit and push to `main`:
+6. Commit and push to `main`:
    ```bash
    git add -A && git commit -m "Starter: DAGs, data, Beacon impact Action" && git push origin main
    ```
@@ -295,7 +293,7 @@ The same command on one line, with example values (tenant `se1`):
 ./run.sh --agent-id lab-agent-01 --tenant-id se1 --agent-name "Lab agent" --bootstrap-token <paste the bootstrap token> --cloud-endpoint https://se1.platform.bmc.com/beacon/agent-controller
 ```
 
-All five flags are required:
+These flags are required on the first start. `--agent-name` is only a display name, but use it:
 
 | Flag | Value |
 |---|---|
@@ -343,7 +341,7 @@ You need the role Editor or Admin, and data ingress must be on.
 **Or with the API**
 ```bash
 curl -sS -X POST \
-  "$TENANT_URL/agent-management/api/v1/agents/$AGENT_ID/ingestion-token" \
+  "$TENANT_URL/beacon/agent-management/api/v1/agents/$AGENT_ID/ingestion-token" \
   -H "Authorization: Bearer <your Beacon access token>" \
   -H "Accept: application/json"
 ```
@@ -377,7 +375,7 @@ To revoke: call `DELETE` on the same URL. It stops in about 30 seconds.
 
 ### Do it
 
-1. Put the two wheels in `airflow/wheels/`.
+1. Check that `airflow/wheels/` holds one file: `beacon_airflow_plugin-*.whl`.
 2. Make sure the token is in your shell:
    ```bash
    export BEACON_INGEST_TOKEN='bdi_...'
@@ -544,21 +542,43 @@ Pull requests from **forks** do not get secrets. Use a branch in the same repo.
 
 ## Part 8. Run the pull request test
 
-### Test A. A new input file
+### Test A. Change the task file
 
-1. Make a branch:
+**Goal:** change what the `csv_copy` task reads, open a pull request, and read the Beacon report in its description.
+
+1. Start from a clean `main`, then make a branch:
    ```bash
-   git checkout -b test/new-input
+   git checkout main && git pull
+   git checkout -b test/task-reads-returns
    ```
-2. In `dags/csv_copy_dag.py`, change the input to a file Beacon does not know. Change both the `SOURCE` path and the `inlets`:
-   ```python
-   SOURCE = ROOT / "data" / "input" / "returns.csv"
+2. Change the task file `dags/csv_copy_dag.py`. It must read `returns.csv`, a file Beacon has never seen. Two lines change: the `SOURCE` path and the `inlets`. This one command does both:
+   ```bash
+   sed -i.bak 's#"orders.csv"#"returns.csv"#; s#input/orders.csv#input/returns.csv#' dags/csv_copy_dag.py && rm dags/csv_copy_dag.py.bak
+   ```
+   (It works on macOS, Linux and WSL.) Or edit the file by hand.
+3. Check the change. You must see exactly these two lines changed:
+   ```bash
+   git diff
+   ```
+   ```diff
+   -SOURCE = ROOT / "data" / "input" / "orders.csv"
+   +SOURCE = ROOT / "data" / "input" / "returns.csv"
    ...
-   inlets=[Dataset("git", "data/input/returns.csv")],
+   -        inlets=[Dataset("git", "data/input/orders.csv")],
+   +        inlets=[Dataset("git", "data/input/returns.csv")],
    ```
-3. **Do not run this DAG in Airflow.** The test only works while Beacon has never seen `returns.csv`.
-4. Commit, push, and open a pull request into `main`.
-5. Wait about a minute. Open the PR and read the description. The report is at the bottom.
+4. **Do not run this DAG in Airflow.** The test only works while Beacon has never seen `returns.csv`.
+5. Commit, push, and open the pull request:
+   ```bash
+   git add dags/csv_copy_dag.py
+   git commit -m "csv_copy: read from returns.csv"
+   git push -u origin test/task-reads-returns
+   gh pr create --base main --title "csv_copy: read from returns.csv" --body "Lab test"
+   ```
+   No `gh`? Open the link that `git push` prints.
+6. Wait about a minute. On GitHub open the PR, stay on the **Conversation** tab, and look at the **description** (the first box, written by you). The Action adds the report to the bottom of it. Under **Checks** at the bottom of the page you see **Beacon impact analysis** running, then done.
+
+If the description has no report after 3 minutes, open the **Actions** tab, open the latest **Beacon impact analysis** run, and read the log. See Troubleshooting.
 
 You should see:
 
@@ -572,12 +592,20 @@ You should see:
 
 The check stays **red** on this PR, on purpose. It is blocked because `returns.csv` is new and `orders_clean.csv` has no owner.
 Adding owners does not turn this PR green, because the new file is still unknown to Beacon.
-Close this PR when you are done reading it.
+Close this PR when you are done reading it. Then go back to `main` (`git checkout main`) before Test B.
 
 ### Test B. A change to the data file
 
 The workflow also starts when a file under `data/` changes.
-Edit `data/input/orders.csv`, push, and open a PR.
+```bash
+git checkout main && git pull
+git checkout -b test/change-data
+echo "5,hooli,99.99,shipped" >> data/input/orders.csv
+git add -A && git commit -m "Change orders.csv" && git push -u origin test/change-data
+gh pr create --fill
+```
+
+The new row has the same four columns as the file: `order_id,customer,amount,status`.
 The Action finds the DAG that declares that file, then runs the same lookup.
 Both files are known to Beacon here, so this PR can turn green once the owners are set (Part 9).
 
@@ -602,7 +630,7 @@ Both files are known to Beacon here, so this PR can turn green once the owners a
    (Beacon owner on the left, GitHub login on the right.)
 4. The GitHub user must be a collaborator on the repo to be a reviewer.
 5. GitHub does not let the PR author review their own PR. If the owner opened the PR, the report says so.
-6. Re-run the check on the Test B PR. The `beacon: missing owner` label goes away.
+6. Re-run the check on the Test B PR: on GitHub open the PR, click **Checks**, open **Beacon impact analysis**, click **Re-run all jobs**. The `beacon: missing owner` label goes away.
 
 ---
 
@@ -617,7 +645,8 @@ Both files are known to Beacon here, so this PR can turn green once the owners a
 | DAG fails: `No such file or directory: data/output/...` | `data/output/.gitkeep` is missing from your repo | Add it (Part 1) |
 | DAG fails: `Permission denied` on `data/output` (Linux) | The Airflow user cannot write to the folder | `chmod -R a+w data` |
 | DAG and task appear but no files | Datasets not declared | Check `inlets` and `outlets` |
-| `No module named datahub_airflow_plugin` | Wheels not in the image | Put both wheels in `airflow/wheels/`, rebuild |
+| `No module named datahub_airflow_plugin` | Wheels not in the image | Put the plugin wheel in `airflow/wheels/`, rebuild |
+| The PR description has no report | The Action did not run, or failed | Actions tab, open the run, read the log. Check the secret (Part 7) and that Actions are on |
 | The Action says `BEACON_API_TOKEN secret is not set` | Missing secret, or PR from a fork | Part 7; use a branch in the same repo |
 | `401` from the Action | Beacon API token expired or wrong | Make a new one in Part 6 |
 | Action says "not found in Beacon" for a file you expect | No DAG run has created it yet | Run the DAG, then re-run the check |
